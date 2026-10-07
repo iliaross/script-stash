@@ -48,6 +48,9 @@ problem-solving. This is my personal toolbox of utilities I built over time.
   Runs an arbitrary shell command across selected debug hosts via
   `hosts-sync.bash` remote-command mode, defaulting to currently running local
   VMs and preserving command arguments through shell-quoting.
+- **utm-nfs-setup.bash**
+  Sets up NFS root exports on Linux guests for the connected Mac, with
+  client-specific rules in a selected nftables profile.
 - **hosts-connect.bash**  
   Convenience wrapper around `ssh` to connect to `debug-*` hosts using short
   names, resolving the full hostname from `/etc/hosts` and reading the SSH
