@@ -50,7 +50,7 @@
 #   # Records: host autoconfig autodiscover mail webmail admin ftp www
 #
 # It will:
-#   - Find the matching "# Segment: <name> [auto|auto-local]" block
+#   - Find a matching [auto], [auto-local] or [auto-local-mount] segment
 #   - Read the Systems, Domains and Records lines
 #   - Replace the lines below them (until the next "#" line or end of file)
 #     with freshly generated /etc/hosts entries
@@ -126,13 +126,15 @@ trim() {
 # Print starting message
 section "Detecting segment block"
 
-# Find the start line of the relevant segment block
+# Accept all automatic markers, including segments requiring mounted file sync.
+# Regenerate the records below this header without replacing the marker.
 start_line="$(
-	grep -nE "^[[:space:]]*# [[:space:]]*Segment[[:space:]]*:?[[:space:]]*${SEGMENT}[[:space:]]*\[auto(-local)?\]" "$HOSTS_FILE" \
+	grep -nE "^[[:space:]]*# [[:space:]]*Segment[[:space:]]*:?[[:space:]]*${SEGMENT}[[:space:]]*\[auto(-local(-mount)?)?\]" "$HOSTS_FILE" \
 		| head -n1 \
 		| cut -d: -f1
 )" || true
 
+# A missing or unsupported marker must not cause another block to be rewritten.
 if [ -z "${start_line:-}" ]; then
 	printf '%s\n' "$(color red "Error: No relevant segment block found for: $SEGMENT")" >&2
 	exit 1

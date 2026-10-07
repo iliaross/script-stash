@@ -44,6 +44,10 @@ problem-solving. This is my personal toolbox of utilities I built over time.
   with specific support for Webmin and its modules, filtering by running virtual
   machine or domain patterns, and syncing full projects, current module
   directories, or single files over `rsync`.
+- **hosts-mount.bash**
+  Manages persistent NFS automounts for UTM guest filesystems on macOS.
+- **hosts-local-lib.bash**
+  Shared helpers for host parsing, VM matching, timeouts and NFS checks.
 - **hosts-sync-exec.bash**  
   Runs an arbitrary shell command across selected debug hosts via
   `hosts-sync.bash` remote-command mode, defaulting to currently running local
