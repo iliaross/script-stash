@@ -1207,36 +1207,41 @@ printf "Access mode   : %s\n\n" "$(color green "$REMOTE_ACCESS_LABEL")"
 # Scan the remote folder and build the file list
 section "Scanning remote folder"
 
+# Whole-tree downloads ignore the per-file count, size and ordering options.
 if [ "$WHOLE_DIR_MODE" -eq 1 ]; then
 	printf "Mode          : %s\n" "$(color cyan "whole directory tree")"
 	printf "Filters       : %s\n" "$(color dim "--count, --min-size, --max-size, and --sort ignored")"
 else
+	# File selection reports only limits that will affect the remote scan.
 	printf "Limit         : %s\n" "$(color cyan "$COUNT")"
 	printf "Sort          : %s\n" "$(color cyan "$SORT_MODE")"
-	printf "Min size      : %s\n" "$(color cyan "${MIN_SIZE:-<none>}")"
-	printf "Max size      : %s\n" "$(color cyan "${MAX_SIZE:-<none>}")"
+	# Omit size limits that were not supplied.
+	if [ -n "$MIN_SIZE" ]; then
+		printf "Min size      : %s\n" "$(color cyan "$MIN_SIZE")"
+	fi
+	# A maximum size is independent of the minimum size.
+	if [ -n "$MAX_SIZE" ]; then
+		printf "Max size      : %s\n" "$(color cyan "$MAX_SIZE")"
+	fi
 fi
 
+# Display only active content and filename filters.
 if [ -n "$SEARCH_TEXT" ]; then
 	printf "Contains      : %s\n" "$(color cyan "$SEARCH_TEXT")"
-else
-	printf "Contains      : %s\n" "$(color dim "<none>")"
 fi
 
+# Combine supplied include patterns into one readable field.
 if [ "${#INCLUDE_NAME_PATTERNS[@]}" -gt 0 ]; then
 	include_name_display=$(printf '%s, ' "${INCLUDE_NAME_PATTERNS[@]}")
 	include_name_display="${include_name_display%, }"
 	printf "Name include  : %s\n" "$(color cyan "$include_name_display")"
-else
-	printf "Name include  : %s\n" "$(color dim "<none>")"
 fi
 
+# Omit the exclude field when no name exclusions were supplied.
 if [ "${#EXCLUDE_NAME_PATTERNS[@]}" -gt 0 ]; then
 	exclude_name_display=$(printf '%s, ' "${EXCLUDE_NAME_PATTERNS[@]}")
 	exclude_name_display="${exclude_name_display%, }"
 	printf "Name exclude  : %s\n" "$(color cyan "$exclude_name_display")"
-else
-	printf "Name exclude  : %s\n" "$(color dim "<none>")"
 fi
 
 if [ "$USE_DEFAULT_EXCLUDES" -eq 1 ]; then
