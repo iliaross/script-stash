@@ -49,6 +49,8 @@ problem-solving. This is my personal toolbox of utilities I built over time.
 - **hosts-sync-exec.bash**  
   Shortcut for `hosts-sync.bash exec`, using the same options and `--` command
   separator.
+- **utm-snapshots.bash**
+  Restores or replaces named snapshots of running UTM guests.
 - **utm-nfs-setup.bash**
   Sets up NFS root exports on Linux guests for the connected Mac, with
   client-specific rules in a selected nftables profile.
