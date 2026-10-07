@@ -45,6 +45,14 @@ for mount_timeout in "${HOSTS_SYNC_MOUNT_TIMEOUT:-5}" "${HOSTS_SYNC_MOUNT_TRANSF
 	fi
 done
 
+# Zero disables sharing; positive values bound idle connection lifetime.
+ssh_persist="${HOSTS_SYNC_SSH_PERSIST:-15}"
+# Reject invalid idle durations before any host selection or socket creation.
+if [ "$ssh_persist" != 0 ] && ! hosts_valid_timeout "$ssh_persist"; then
+	printf 'Error: HOSTS_SYNC_SSH_PERSIST must be 0 or whole seconds from 1 through 86400\n' >&2
+	exit 1
+fi
+
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
 	use_color=1
 else
@@ -268,6 +276,8 @@ File sync to local VMs tries NFS first, then SSH if no usable mount is found.
 Hosts marked [auto-local-mount] are skipped instead of falling back to SSH.
 --ssh bypasses NFS for every host. A failed NFS copy is never retried over SSH.
 Use --ssh for large module or project copies; NFS is optional for single files.
+SSH file sync keeps idle connections for 15 seconds. Set HOSTS_SYNC_SSH_PERSIST
+to another number of seconds to change this, or to 0 to disable reuse.
 The old positional/empty-argument interface is no longer supported.
 EOF
 }
@@ -1040,6 +1050,29 @@ run_command_with_retries() {
 			delay=$(( delay * 2 ))
 		fi
 	done
+}
+
+# sync_ssh_reuse(auth): set sync_ssh_options for pubkey or password file sync.
+# On an unsafe socket directory, return failure with fresh-connection options.
+# Private sockets survive script exits, but SSH closes idle masters automatically.
+sync_ssh_reuse() {
+	local auth="$1" directory="/tmp/hosts-sync-ssh-${UID}" permissions
+	sync_ssh_options='-o ControlMaster=no -o ControlPath=none'
+	# Explicitly disable sharing, including any inherited SSH configuration.
+	[ "$ssh_persist" != 0 ] || return 0
+	# Concurrent saves may create this directory at the same time.
+	(umask 077; mkdir -m 700 "$directory") 2>/dev/null || true
+	# Never use another user's directory or follow a substituted symlink.
+	if [ -L "$directory" ] || [ ! -d "$directory" ] || [ ! -O "$directory" ]; then
+		return 1
+	fi
+	# BSD and GNU stat spell the permission query differently.
+	permissions="$(stat -f '%Lp' "$directory" 2>/dev/null)" ||
+		permissions="$(stat -c '%a' "$directory" 2>/dev/null)" || return 1
+	[ "$permissions" = 700 ] || return 1
+	# %C separates endpoints and users; the prefix separates authentication modes.
+	# Keepalives let the client discard an unresponsive shared connection.
+	sync_ssh_options="-o ControlMaster=auto -o ControlPersist=$ssh_persist -o ControlPath=$directory/$auth-%C -o ServerAliveInterval=5 -o ServerAliveCountMax=1"
 }
 
 # rsync_guard_option(path): return a shell-quoted --rsync-path directory guard.
@@ -1824,6 +1857,15 @@ process_host() {
 		fi
 		return 0
 	fi
+
+	# Reuse file-sync sessions only; explicit maintenance commands keep their setup.
+	local sync_ssh_options auth_mode=pubkey
+	[ -z "$local_nohup_sshpass" ] || auth_mode=password
+	# An unusable private directory disables reuse without preventing the sync.
+	if ! sync_ssh_reuse "$auth_mode"; then
+		printf 'Warning: private SSH socket directory unavailable; using a fresh connection\n' >&2
+	fi
+	local_sshnocheck+=" $sync_ssh_options"
 
 	# Each destination has its own guarded rsync call and reported result.
 	local rsync_output rsync_status rsync_attempts short_err
