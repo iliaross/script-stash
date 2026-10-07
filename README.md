@@ -40,18 +40,15 @@ problem-solving. This is my personal toolbox of utilities I built over time.
   template while keeping the rest of the file unchanged and saving a backup
   first.
 - **hosts-sync.bash**  
-  Syncs local Git projects to remote `debug-*` hosts defined in `/etc/hosts`,
-  with specific support for Webmin and its modules, filtering by running virtual
-  machine or domain patterns, and syncing full projects, current module
-  directories, or single files over `rsync`.
+  Syncs projects, modules or single files to selected `debug-*` hosts over SSH
+  or NFS, with mappings for Webmin and Usermin. Also runs remote commands over SSH.
 - **hosts-mount.bash**
   Manages persistent NFS automounts for UTM guest filesystems on macOS.
 - **hosts-local-lib.bash**
   Shared helpers for host parsing, VM matching, timeouts and NFS checks.
 - **hosts-sync-exec.bash**  
-  Runs an arbitrary shell command across selected debug hosts via
-  `hosts-sync.bash` remote-command mode, defaulting to currently running local
-  VMs and preserving command arguments through shell-quoting.
+  Shortcut for `hosts-sync.bash exec`, using the same options and `--` command
+  separator.
 - **utm-nfs-setup.bash**
   Sets up NFS root exports on Linux guests for the connected Mac, with
   client-specific rules in a selected nftables profile.
