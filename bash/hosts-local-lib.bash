@@ -81,7 +81,7 @@ hosts_host_key() {
 # hosts_local_records(file, [raw=0]): print host, IP and segment kind, tab-separated.
 # raw=1 retains debug- and trailing * for sync's SSH alias handling.
 # Keep duplicate records so callers can reject ambiguous mount destinations.
-# Segment kinds are remote, local, and mount (NFS required for file sync).
+# Kinds: remote, physical (local SSH), local VM, or mount (NFS required).
 hosts_local_records() {
 	LC_ALL=C awk -v raw="${2:-0}" '
 		/^[[:space:]]*#[[:space:]]*Segment[[:space:]]*:/ {
@@ -91,6 +91,9 @@ hosts_local_records() {
 			# Older local markers and UTM headers retain their meaning.
 			else if ($0 ~ /\[auto-local\]/ ||
 			         $0 ~ /:[[:space:]]*UTM([[:space:]]|$)/) kind = "local"
+			# Minisforum is local hardware, not a guest in the VM inventory.
+			if (kind == "local" &&
+			    tolower($0) ~ /:[[:space:]]*minisforum([[:space:]]|$)/) kind = "physical"
 			next
 		}
 		# Comments and records disabled by a trailing bare # are not hosts.

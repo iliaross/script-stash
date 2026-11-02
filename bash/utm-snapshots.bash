@@ -316,10 +316,11 @@ if [ -n "$host_filter" ]; then
 		host_matches=$((host_matches + 1))
 		host_kind="$kind"
 	done <"$task_dir/hosts"
-	# Reject duplicates and remote hosts before deriving the shared guest key.
+	# Reject duplicates and non-VM hosts before deriving the shared guest key.
 	[ "$host_matches" -gt 0 ] || fail "No debug-$host_filter entry in $hosts_file."
 	[ "$host_matches" -eq 1 ] || fail "Duplicate hostname: $host_filter."
-	[ "$host_kind" != remote ] || fail "$host_filter is not a local UTM host; remote machines have no UTM snapshots."
+	[ "$host_kind" = local ] || [ "$host_kind" = mount ] ||
+		fail "$host_filter is not a local UTM host; physical and remote machines have no UTM snapshots."
 	host_key="$(hosts_host_key "$host_filter")"
 fi
 

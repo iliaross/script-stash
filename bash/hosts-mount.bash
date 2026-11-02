@@ -180,7 +180,8 @@ if [ "$action" = --add-mount ]; then
 	# Match requested local hosts against the complete VM inventory.
 	while IFS=$'\t' read -r host ip kind; do
 		requested "$host" || continue
-		[ "$kind" != remote ] || continue
+		# Physical local hosts must not be matched to similarly named UTM VMs.
+		[ "$kind" = local ] || [ "$kind" = mount ] || continue
 		# Map fields must be plain names and literal IPv4 addresses.
 		if ! hosts_valid_name "$host" || ! hosts_valid_ip "$ip"; then
 			printf 'Warning: skipping invalid host or IPv4 address: %s %s\n' "$host" "$ip" >&2
