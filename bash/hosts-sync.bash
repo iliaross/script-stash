@@ -166,6 +166,21 @@ git_rel_from_arg() {
 	printf '%s\n' "$rel"
 }
 
+# find_project_root_rel(context_rel): find the enclosing repository below Git.
+# A .git file also marks a worktree. Unversioned trees retain the flat layout.
+find_project_root_rel() {
+	local context_rel="$1" dir="$git_home/$1"
+	while [ "$dir" != "$git_home" ]; do
+		# Stop at the nearest repository, even inside a grouping directory.
+		if [ -d "$dir/.git" ] || [ -f "$dir/.git" ]; then
+			printf '%s\n' "${dir#"$git_home/"}"
+			return 0
+		fi
+		dir="${dir%/*}"
+	done
+	printf '%s\n' "${context_rel%%/*}"
+}
+
 find_module_source_rel() {
 	local context_rel="$1"
 	local context_path="$git_home/$context_rel"
@@ -183,27 +198,30 @@ find_module_source_rel() {
 			printf '%s\n' "${dir#"${git_home}/"}"
 			return 0
 		fi
-		[ "$dir" = "$git_home/$project_root" ] && break
+		[ "$dir" = "$git_home/$project_root_rel" ] && break
 		dir="${dir%/*}"
 	done
 
-	case "$context_rel" in
+	# Use the logical project name for routing, without its grouping folders.
+	case "$project_root${context_rel#"$project_root_rel"}" in
 		webmin/*/*)
-			module="${context_rel#webmin/}"
+			module="${context_rel#"$project_root_rel/"}"
 			module="${module%%/*}"
-			[ -n "$module" ] && printf 'webmin/%s\n' "$module" && return 0
+			[ -n "$module" ] && printf '%s/%s\n' "$project_root_rel" "$module" && return 0
 			;;
 		usermin/*/*)
-			module="${context_rel#usermin/}"
+			module="${context_rel#"$project_root_rel/"}"
 			module="${module%%/*}"
-			[ -n "$module" ] && printf 'usermin/%s\n' "$module" && return 0
+			[ -n "$module" ] && printf '%s/%s\n' "$project_root_rel" "$module" && return 0
 			;;
 	esac
 
 	if [ "$project_root" != "webmin" ] && [ "$project_root" != "usermin" ]; then
-		if [ -f "$git_home/$project_root/module.info" ] || \
-		   [ -f "$git_home/$project_root/module.info.dist" ]; then
-			printf '%s\n' "$project_root"
+		# Cloudmin Pro extends server-manager without its own module.info.
+		if [ -f "$git_home/$project_root_rel/module.info" ] || \
+		   [ -f "$git_home/$project_root_rel/module.info.dist" ] || \
+		   [ "$project_root" = "cloudmin-pro" ]; then
+			printf '%s\n' "$project_root_rel"
 			return 0
 		fi
 	fi
@@ -243,7 +261,7 @@ Usage:
   hosts-sync.bash exec [options] -- COMMAND [ARG ...]
 
 Selection (shared by sync and exec):
-  --running       Select running local VMs and remote hosts (default).
+  --running       Select running local VMs, Minisforum and remote hosts (default).
   --all           Include local VMs without checking their running state.
   --local         Select only hosts in local segments.
   --host HOST     Match an exact full hostname or its first label.
@@ -270,6 +288,7 @@ Examples:
 
 On macOS, --running selects local VMs only when UTM reports them as started,
 even if they have saved or active mounts. This applies to sync and exec.
+Minisforum [auto-local] hosts use SSH and do not require a running UTM VM.
 Use --all to skip VM discovery.
 
 File sync to local VMs tries NFS first, then SSH if no usable mount is found.
@@ -396,6 +415,7 @@ section "Arguments and mode"
 # exec has no project context and cannot enter file-copy mode accidentally.
 project_abs="${project_arg%/}"
 project_rel=""
+project_root_rel=""
 # Only file transfers need a local source directory.
 if [ "$action" = sync ]; then
 	case "$project_abs" in
@@ -409,9 +429,10 @@ if [ "$action" = sync ]; then
 		..|../*|*/../*|*/..) argument_error 'Project paths must not contain .. components.' ;;
 	esac
 	[ -d "$project_abs" ] || argument_error "Project directory does not exist: $project_abs"
+	project_root_rel="$(find_project_root_rel "$project_rel")"
 fi
 # Show the resolved project and shared selectors before host discovery.
-project_root="${project_rel%%/*}"
+project_root="${project_root_rel##*/}"
 pretty_git_home="${git_home/$HOME/~}"
 pretty_project="${project_abs/$HOME/~}"
 # Explicit commands have no local project to display.
@@ -485,7 +506,7 @@ if [ "$module_sync" -eq 1 ]; then
 
 	# A module search must stay within the selected repository.
 	case "$module_context_rel" in
-		"$project_root"|"$project_root"/*)
+		"$project_root_rel"|"$project_root_rel"/*)
 			;;
 		*)
 			printf "%s\n" "$(color red "Error: Module context path must be inside project root '$project_root'.")" >&2
@@ -515,7 +536,7 @@ elif [ "$single_file_sync" -eq 1 ]; then
 	mode_label="single"
 else
 	# With neither narrowing option, copy from the repository root.
-	project_source_rel="$project_root"
+	project_source_rel="$project_root_rel"
 	source_rel="${project_source_rel}/"
 	mode_label="full"
 fi
@@ -571,6 +592,7 @@ host_ips_keys=()
 host_ips_vals=()
 debug_hosts_all=()
 local_bases=()
+physical_hosts=()
 mount_only_hosts=()
 duplicate_host_names=()
 seen_host_names=()
@@ -612,6 +634,10 @@ while IFS=$'\t' read -r tok ip_field segment_kind; do
 		# Local membership uses full hostnames across product domains.
 		if ! in_list "$server_fqdn" "${local_bases[@]}"; then
 			local_bases+=( "$server_fqdn" )
+		fi
+		# Physical machines stay eligible for --local without a VM match.
+		if [ "$segment_kind" = physical ]; then
+			physical_hosts+=( "$server_fqdn" )
 		fi
 		# Keep the mount requirement when aliases appear in several segments.
 		# --ssh overrides this transfer policy after duplicate-name checks.
@@ -677,7 +703,7 @@ for h in "${debug_hosts_all[@]}"; do
 	server_running_key="$(host_running_key "$server")"
 	
 	is_local=0
-	# Only local segment members are subject to the running-state filter.
+	# Local membership includes both VM segments and physical Minisforum hosts.
 	if [ "${#local_bases[@]}" -ne 0 ] && in_list "$server" "${local_bases[@]}"; then
 		is_local=1
 	fi
@@ -710,8 +736,9 @@ for h in "${debug_hosts_all[@]}"; do
 	fi
 
 	# Saved mounts and stale NFS metadata do not prove a guest is running.
-	# Apply the same VM filter before either a mount probe or an SSH operation.
-	if [ "$running_mode" -eq 1 ] && [ "$is_local" -eq 1 ]; then
+	# Apply the same VM filter before either transport; physical hosts bypass it.
+	if [ "$running_mode" -eq 1 ] && [ "$is_local" -eq 1 ] &&
+	   ! in_list "$server" "${physical_hosts[@]}"; then
 		# An empty inventory cannot confirm any local guest is running.
 		if [ "${#incl_instances[@]}" -eq 0 ]; then
 			continue
@@ -738,13 +765,8 @@ for h in "${debug_hosts_all[@]}"; do
 		fi
 	fi
 
-	# Cloudmin GPL and Pro are separate server-manager modules, so each one
-	# syncs only to hosts of its own edition
+	# Cloudmin GPL is shared by both editions; Pro adds files below pro/.
 	if [ "$project_root" = "cloudmin-pro" ] && ! printf '%s\n' "$server_raw" | grep -q -- '-pro'; then
-		continue
-	fi
-	# The GPL module must not replace the Pro module on a Pro guest.
-	if [ "$project_root" = "cloudmin-gpl" ] && printf '%s\n' "$server_raw" | grep -q -- '-pro'; then
 		continue
 	fi
 
@@ -792,13 +814,15 @@ target_project_rel="$project_rel"
 if [ "$mode_label" = "module" ]; then
 	target_project_rel="${module_source_rel%/}"
 fi
+# Grouping directories belong only to local source paths, never guest paths.
+target_project_rel="$project_root${target_project_rel#"$project_root_rel"}"
 
 # If the repo itself is a Webmin module (standalone module repo),
 # treat it as webmin/<module>. This covers repos like "nftables".
 if [ "$project_root" != "webmin" ] && [ "$project_root" != "usermin" ]; then
-	if [ -f "$git_home/$project_root/module.info" ] || \
-	   [ -f "$git_home/$project_root/module.info.dist" ] || \
-	   [ -d "$git_home/$project_root/lang" ]; then
+	if [ -f "$git_home/$project_root_rel/module.info" ] || \
+	   [ -f "$git_home/$project_root_rel/module.info.dist" ] || \
+	   [ -d "$git_home/$project_root_rel/lang" ]; then
 		projectroottarget="webmin/$project_root"
 	fi
 fi
@@ -867,10 +891,14 @@ if [[ "$project_root" =~ ^(authentic-theme-src|virtual-server-theme|cloudmin-gpl
 		projectroottarget="${projectroottarget/$project_root/virtual-server/pro}"
 	fi
 
-	# Both Cloudmin editions install as server-manager; keep installed metadata.
-	if [ "$project_root" = "cloudmin-gpl" ] || [ "$project_root" = "cloudmin-pro" ]; then
+	# The shared Cloudmin module keeps the guest's installed metadata.
+	if [ "$project_root" = "cloudmin-gpl" ]; then
 		projectroottarget="${projectroottarget/$project_root/server-manager}"
 		rsyncextraflags+=" --exclude=module.info"
+	fi
+	# Pro is an extension of the shared server-manager module.
+	if [ "$project_root" = "cloudmin-pro" ]; then
+		projectroottarget="${projectroottarget/$project_root/server-manager/pro}"
 	fi
 fi
 
@@ -1382,8 +1410,9 @@ process_host() {
 			return 0
 		fi
 	fi
-	# Explicit SSH bypasses mount I/O, but keeps host selection and name guards.
+	# Explicit SSH and physical hosts bypass mounts but keep the name guards.
 	if [ "$sync_ssh" -eq 0 ] && [ "$is_local" -eq 1 ] && [ -z "$sshcmd" ] &&
+	   ! in_list "$server" "${physical_hosts[@]}" &&
 	   { [ "$mount_only" -eq 1 ] || hosts_valid_name "$server"; }; then
 		mount_point="$HOME/Mounts/$server"
 		mount_ip="$(get_host_ip "$server_raw")"
@@ -1486,50 +1515,51 @@ process_host() {
 
 	# For single-file/path syncs, mirror the subdirectory layout
 	# inside the repo on the remote side.
-	if [ "$mode_label" = "single" ] && [ "$project_root" != "Virtualmin-Config" ]; then
+	if [ "$mode_label" = "single" ] && [ "$project_root" != "Virtualmin-Config" ] &&
+	   [ "$project_root" != "Cloudmin-Config" ]; then
 		local base_rel rel_to_base rel_subdir
 
 		# Webmin contexts include the module name already used in the target.
 		if [ "$project_root" = "webmin" ]; then
-			case "$project_rel" in
+			case "$target_project_rel" in
 				webmin/*)
-					local module="${project_rel#webmin/}"
+					local module="${target_project_rel#webmin/}"
 					module="${module%%/*}"
 					# Remove the Webmin module prefix already present in the
 					# target.
 					if [ -n "$module" ]; then
-						base_rel="webmin/$module"
+						base_rel="$project_root_rel/$module"
 					# An empty module name uses the Webmin tree.
 					else
-						base_rel="webmin"
+						base_rel="$project_root_rel"
 					fi
 					;;
 				*)
-					base_rel="webmin"
+					base_rel="$project_root_rel"
 					;;
 			esac
 		# Usermin uses the same module-relative single-file routing.
 		elif [ "$project_root" = "usermin" ]; then
-			case "$project_rel" in
+			case "$target_project_rel" in
 				usermin/*)
-					local module="${project_rel#usermin/}"
+					local module="${target_project_rel#usermin/}"
 					module="${module%%/*}"
 					# Remove the Usermin module prefix already present in the
 					# target.
 					if [ -n "$module" ]; then
-						base_rel="usermin/$module"
+						base_rel="$project_root_rel/$module"
 					# An empty module name uses the Usermin tree.
 					else
-						base_rel="usermin"
+						base_rel="$project_root_rel"
 					fi
 					;;
 				*)
-					base_rel="usermin"
+					base_rel="$project_root_rel"
 					;;
 			esac
 		# Standalone repositories map from their own root directory.
 		else
-			base_rel="$project_root"
+			base_rel="$project_root_rel"
 		fi
 
 		# Example:
@@ -1614,6 +1644,40 @@ process_host() {
 		# Exclude repository packaging files from a full Perl-library copy.
 		if [ "$mode_label" = "full" ]; then
 			initial_source="${source_rel}lib/Virtualmin/"
+		fi
+	fi
+
+	# Cloudmin-Config libraries follow the package's Perl namespace layout.
+	if [ "$project_root" = "Cloudmin-Config" ]; then
+		target="usr/share/perl5/Cloudmin"
+		# RHEL packages install architecture-independent Perl in vendor_perl.
+		if [ "$rhelwebmindir" -eq 1 ]; then
+			target="usr/share/perl5/vendor_perl/Cloudmin"
+		fi
+		# Full sync copies library contents without packaging or test files.
+		if [ "$mode_label" = "full" ]; then
+			initial_source="$project_root_rel/lib/Cloudmin/"
+		else
+			# Derive saved-file destinations from the file, not the editor folder.
+			local config_rel="${source_rel#"$project_root_rel/"}"
+			case "$config_rel" in
+				lib/Cloudmin/*)
+					config_rel="${config_rel#lib/Cloudmin/}"
+					# Retain subdirectories below the installed namespace.
+					if [[ "$config_rel" == */* ]]; then
+						single_rel_subdir="${config_rel%/*}"
+						target+="/$single_rel_subdir"
+					fi
+					;;
+				bin/cloudmin-config-system) target="usr/bin" ;;
+				*)
+					# Other repository files have no installed destination.
+					status_text="Skipped: no installed Cloudmin-Config path for $config_rel."
+					printf '%s: %s\n' "$server" "$status_text"
+					record_sync_result "$server" Webmin skipped "$status_text"
+					return 0
+					;;
+			esac
 		fi
 	fi
 
