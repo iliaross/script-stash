@@ -118,9 +118,9 @@ restore replaces the guest's current state with the named snapshot.
 rotate replaces an existing named snapshot with the guest's disks after shutdown.
 Both actions request a clean shutdown, wait for it, then perform the snapshot
 operation and start the VM again. Rotation does not save running memory.
-Missing snapshots are skipped. Duplicate snapshot names or missing snapshot data
-stop the batch. Neither action installs updates, runs SSH, or selects a VM that
-was stopped when the script started.
+Missing snapshots are skipped. If a VM fails validation, shutdown, the snapshot
+operation, or startup, the script moves on to the next VM and exits nonzero
+after the batch. VMs that were initially stopped stay untouched.
 Shutdown is never forced. On failure, check UTM before restarting or retrying.
 
 --dry-run validates and lists the plan without stopping VMs or changing snapshots.
@@ -191,6 +191,15 @@ lock_dir="/tmp/utm-snapshots-${UID}.lock"
 have_lock=0
 active_vm="" active_step=""
 
+# report_incomplete_vm(message): identify the VM and step that need attention.
+report_incomplete_vm() {
+	printf '\n' >&2
+	field 'Virtual machine' "$active_vm" >&2
+	status danger error "$1 during $active_step" >&2
+	field 'Recovery' 'Check UTM before starting the virtual machine or retrying' yellow >&2
+	field 'Details' 'The operation may be incomplete' yellow >&2
+}
+
 # cleanup(): report unfinished work and remove this invocation's logs and lock.
 cleanup() {
 	# An interrupted operation needs a state check before retrying.
@@ -199,11 +208,7 @@ cleanup() {
 		if [ "$progress_failed" -eq 0 ]; then
 			progress_fail "Interrupted during $active_step"
 		fi
-		printf '\n' >&2
-		field 'Virtual machine' "$active_vm" >&2
-		status danger error "Batch stopped during $active_step" >&2
-		field 'Recovery' 'Check UTM before starting the virtual machine or retrying' yellow >&2
-		field 'Details' 'The operation may be incomplete' yellow >&2
+		report_incomplete_vm 'Batch stopped'
 	fi
 	rm -f "$task_dir"/*
 	rmdir "$task_dir"
@@ -364,74 +369,107 @@ if [ -n "$vm_filter" ] && [ "$matches" -gt 1 ]; then
 	fail 'Several started virtual machines have that name; select a UUID.'
 fi
 
-# Validate every selected VM before stopping guests or changing snapshots.
-section 'Snapshot plan'
-: >"$task_dir/plan"
-while IFS=$'\t' read -r uuid name; do
+# plan_snapshot(uuid, name): add a VM only if its named snapshot is usable.
+plan_snapshot() {
+	local uuid="$1" name="$2" count snapshot_id
 	field 'Virtual machine' "$name"
-	run_utm snapshot list "$uuid" --json || exit 1
+	run_utm snapshot list "$uuid" --json || return 1
 	# Validate field types before matching names or trusting snapshot IDs.
-	printf '%s\n' "$utm_output" >"$task_dir/snapshots"
-	jq -e 'type == "array" and all(.[];
+	printf '%s\n' "$utm_output" >"$task_dir/snapshots" || fail 'Cannot save snapshot metadata.'
+	if ! jq -e 'type == "array" and all(.[];
 		(.id | type == "string" and length > 0) and
 		(.name | type == "string") and (.dataMissing | type == "boolean"))' \
-		"$task_dir/snapshots" >/dev/null || fail "Invalid snapshot metadata for $name."
-	count="$(jq --arg label "$snapshot" '[.[] | select(.name == $label)] | length' "$task_dir/snapshots")"
+		"$task_dir/snapshots" >/dev/null; then
+		progress_fail "Invalid snapshot metadata for $name."
+		return 1
+	fi
+	count="$(jq --arg label "$snapshot" '[.[] | select(.name == $label)] | length' "$task_dir/snapshots")" || return 1
 	# Missing snapshots must be created in UTM before this script can use them.
 	if [ "$count" -eq 0 ]; then
 		status warning warning "Skipped: no snapshot named $snapshot"
 		printf '\n'
-		continue
+		return 0
 	fi
 	# Require a unique name and metadata reporting no missing snapshot data.
-	[ "$count" -eq 1 ] || fail "Several snapshots named $snapshot on $name; rename them in UTM first."
-	jq -e --arg label "$snapshot" '.[] | select(.name == $label) | .dataMissing == false' \
-		"$task_dir/snapshots" >/dev/null || fail "Snapshot data is missing for $name."
-	snapshot_id="$(jq -r --arg label "$snapshot" '.[] | select(.name == $label) | .id' "$task_dir/snapshots")"
-	[[ "$snapshot_id" =~ ^[[:xdigit:]-]{36}$ ]] || fail "Invalid snapshot identifier for $name."
+	if [ "$count" -ne 1 ]; then
+		progress_fail "Several snapshots named $snapshot on $name; rename them in UTM first."
+		return 1
+	fi
+	if ! jq -e --arg label "$snapshot" '.[] | select(.name == $label) | .dataMissing == false' \
+		"$task_dir/snapshots" >/dev/null; then
+		progress_fail "Snapshot data is missing for $name."
+		return 1
+	fi
+	snapshot_id="$(jq -r --arg label "$snapshot" '.[] | select(.name == $label) | .id' "$task_dir/snapshots")" || return 1
+	if ! [[ "$snapshot_id" =~ ^[[:xdigit:]-]{36}$ ]]; then
+		progress_fail "Invalid snapshot identifier for $name."
+		return 1
+	fi
 	# Save IDs, not names, so execution uses exactly the snapshots just checked.
-	printf '%s\t%s\t%s\n' "$uuid" "$snapshot_id" "$name" >>"$task_dir/plan"
+	printf '%s\t%s\t%s\n' "$uuid" "$snapshot_id" "$name" >>"$task_dir/plan" || fail 'Cannot write the snapshot plan.'
 	field 'Snapshot ID' "$snapshot_id" gray
 	status neutral planned "$action"
 	printf '\n'
-done <"$task_dir/selected"
-# Make an empty batch clear without showing an empty execution section.
-if [ ! -s "$task_dir/plan" ]; then
-	field 'Status' 'No matching snapshots; nothing to do' yellow
-	printf '\n'
-	exit 0
-fi
-# Stop here for a preview, after validating every planned snapshot.
-[ "$dry_run" -eq 0 ] || exit 0
+}
 
-# UTM owns snapshot replacement; never delete an old snapshot before saving.
-section 'Applying snapshots'
-operation=restore
-[ "$action" != rotate ] || operation=overwrite
-while IFS=$'\t' read -r uuid snapshot_id name; do
+# apply_snapshot(uuid, snapshot_id, name): stop at the first failed step on this VM.
+apply_snapshot() {
+	local uuid="$1" snapshot_id="$2" name="$3"
 	field 'Virtual machine' "$name"
 	field 'Snapshot' "$snapshot"
 	# Recheck running state immediately before each action.
-	run_utm status "$uuid" || exit 1
-	[ "$utm_output" = started ] || fail "$name is no longer started; stopping the batch."
+	run_utm status "$uuid" || return 1
+	if [ "$utm_output" != started ]; then
+		progress_fail "$name is no longer started."
+		return 1
+	fi
 	# Clean shutdown works for disk-only snapshots and the Apple VM backend.
 	active_vm="$name" active_step="shutdown"
 	progress_begin 'Shutdown' 'Requesting clean shutdown'
-	run_utm stop "$uuid" --request || exit 1
-	wait_for_state "$uuid" stopped "$name" || exit 1
+	run_utm stop "$uuid" --request || return 1
+	wait_for_state "$uuid" stopped "$name" || return 1
 	progress_done 'virtual machine is stopped'
 	# Report success only after UTM returns without an error.
 	active_step="$action"
 	progress_begin 'Progress' "Applying $action"
-	run_utm snapshot "$operation" "$uuid" --snapshot "$snapshot_id" || exit 1
+	run_utm snapshot "$operation" "$uuid" --snapshot "$snapshot_id" || return 1
 	progress_done "snapshot $action succeeded"
 	# Start only after confirmed success; a failed restore may be incomplete.
 	active_step="startup after $action"
 	progress_begin 'Startup' 'Starting virtual machine'
-	run_utm start "$uuid" || exit 1
-	wait_for_state "$uuid" started "$name" || exit 1
+	run_utm start "$uuid" || return 1
+	wait_for_state "$uuid" started "$name" || return 1
 	progress_done 'virtual machine is started'
 	active_vm="" active_step=""
 	status success success "Completed $action; virtual machine is started"
 	printf '\n'
-done <"$task_dir/plan"
+}
+
+# Check all selected snapshots before changing any VM.
+section 'Snapshot plan'
+: >"$task_dir/plan" || fail 'Cannot create the snapshot plan.'
+failed_vms=0
+while IFS=$'\t' read -r uuid name; do
+	plan_snapshot "$uuid" "$name" || failed_vms=$((failed_vms + 1))
+done <"$task_dir/selected"
+
+if [ ! -s "$task_dir/plan" ]; then
+	field 'Status' 'No snapshots planned; nothing to do' yellow
+elif [ "$dry_run" -eq 0 ]; then
+	section 'Applying snapshots'
+	operation=restore
+	[ "$action" != rotate ] || operation=overwrite
+	while IFS=$'\t' read -r uuid snapshot_id name; do
+		if ! apply_snapshot "$uuid" "$snapshot_id" "$name"; then
+			failed_vms=$((failed_vms + 1))
+			# A failure before shutdown leaves the guest untouched.
+			[ -z "$active_vm" ] || report_incomplete_vm 'Failed'
+			active_vm="" active_step="" progress_label="" progress_failed=0
+		fi
+	done <"$task_dir/plan"
+fi
+
+if [ "$failed_vms" -gt 0 ]; then
+	field 'Failed VMs' "$failed_vms" red >&2
+	exit 1
+fi
