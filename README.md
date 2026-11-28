@@ -40,8 +40,9 @@ problem-solving. This is my personal toolbox of utilities I built over time.
   template while keeping the rest of the file unchanged and saving a backup
   first.
 - **hosts-sync.bash**  
-  Syncs projects, modules or single files to selected `debug-*` hosts over SSH
-  or NFS, with mappings for Webmin and Usermin. Also runs remote commands over SSH.
+  Syncs projects, modules or single files to selected `debug-*` hosts, with
+  mappings for Webmin and Usermin. File sync requires `--ssh` for SSH or
+  `--nfs` for mounted copies on local VMs. Remote commands use SSH.
 - **hosts-mount.bash**
   Manages persistent NFS automounts for UTM guest filesystems on macOS.
 - **hosts-local-lib.bash**

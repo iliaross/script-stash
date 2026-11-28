@@ -4,7 +4,7 @@
 # Licensed under the MIT License
 #
 # Sync Git projects to debug-* hosts or run explicit maintenance commands.
-# File sync to local VMs prefers NFS; --ssh bypasses mount checks.
+# File sync requires --ssh or --nfs.
 # Explicit commands always use SSH. Password-based SSH reads DEBUG_SSHPASS.
 # Run with --help for named options and examples.
 
@@ -35,15 +35,6 @@ readonly nohup_cmd="nohup"
 readonly default_user="root"
 # Keep SSH failures visible while suppressing routine connection notices.
 readonly sshnocheck='-o ConnectTimeout=2 -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o LogLevel=ERROR'
-
-# Mount probes and transfers have independent deadlines.
-for mount_timeout in "${HOSTS_SYNC_MOUNT_TIMEOUT:-5}" "${HOSTS_SYNC_MOUNT_TRANSFER_TIMEOUT:-120}"; do
-	# Reject invalid timeouts before checking any guests.
-	if ! hosts_valid_timeout "$mount_timeout"; then
-		printf 'Error: mount timeouts must be whole seconds from 1 through 86400.\n' >&2
-		exit 1
-	fi
-done
 
 # Zero disables sharing; positive values bound idle connection lifetime.
 ssh_persist="${HOSTS_SYNC_SSH_PERSIST:-15}"
@@ -257,7 +248,7 @@ get_host_ip() {
 usage() {
 	cat <<'EOF'
 Usage:
-  hosts-sync.bash sync --project DIR [--file PATH] [--module] [options]
+  hosts-sync.bash sync (--ssh | --nfs) --project DIR [--file PATH] [--module] [options]
   hosts-sync.bash exec [options] -- COMMAND [ARG ...]
 
 Selection (shared by sync and exec):
@@ -271,7 +262,8 @@ File sync:
   --project DIR   Project or context directory under ~/Git.
   --file PATH     Copy one path relative to DIR, or an absolute path under it.
   --module        Copy the module containing DIR or --file PATH.
-  --ssh           Use SSH directly, including hosts marked [auto-local-mount].
+  --ssh           Copy files over SSH.
+  --nfs           Copy files through verified NFS mounts on local VMs.
   --copy-links    Copy the contents of source symlinks.
 
 Commands:
@@ -280,21 +272,19 @@ Commands:
   upgrade-packages, sync-time and sync-ssl.
 
 Examples:
-  hosts-sync.bash sync --project ~/Git/webmin --host alma10-pro
-  hosts-sync.bash sync --project ~/Git/webmin --file mysql/index.cgi --module --ssh
-  hosts-sync.bash sync --project ~/Git/webmin --all --match synology.gdn
+  hosts-sync.bash sync --ssh --project ~/Git/webmin --host alma10-pro
+  hosts-sync.bash sync --nfs --project ~/Git/webmin --file mysql/index.cgi
+  hosts-sync.bash sync --ssh --project ~/Git/webmin --all --match synology.gdn
   hosts-sync.bash exec --local -- upgrade-packages
   hosts-sync.bash exec --host alma10-pro -- systemctl restart webmin usermin
 
 On macOS, --running selects local VMs only when UTM reports them as started,
 even if they have saved or active mounts. This applies to sync and exec.
-Minisforum [auto-local] hosts use SSH and do not require a running UTM VM.
+Minisforum [auto-local] hosts are eligible for SSH without a running UTM VM.
 Use --all to skip VM discovery.
 
-File sync to local VMs tries NFS first, then SSH if no usable mount is found.
-Hosts marked [auto-local-mount] are skipped instead of falling back to SSH.
---ssh bypasses NFS for every host. A failed NFS copy is never retried over SSH.
-Use --ssh for large module or project copies; NFS is optional for single files.
+Choose one transport for file sync. --nfs skips hosts without a usable local
+VM mount. A failed mounted copy ends in an error.
 SSH file sync keeps idle connections for 15 seconds. Set HOSTS_SYNC_SSH_PERSIST
 to another number of seconds to change this, or to 0 to disable reuse.
 The old positional/empty-argument interface is no longer supported.
@@ -328,7 +318,7 @@ esac
 project_arg="" single_file_name="" target_name="" domain_filter=""
 # File sync and explicit commands share host selectors and have separate inputs.
 sshcmd="" sshcmd_display="" exec_action="" running_mode=1 selection_set=0 local_only=0
-single_file_sync=0 module_sync=0 copy_links=0 sync_ssh=0
+single_file_sync=0 module_sync=0 copy_links=0 sync_transport=""
 command_args=()
 while [ "$#" -gt 0 ]; do
 	case "$1" in
@@ -366,7 +356,12 @@ while [ "$#" -gt 0 ]; do
 			;;
 		--local) local_only=1; shift ;;
 		--module) module_sync=1; shift ;;
-		--ssh) sync_ssh=1; shift ;;
+		--ssh|--nfs)
+			[ -z "$sync_transport" ] || [ "$sync_transport" = "${1#--}" ] ||
+				argument_error 'Use only one of --ssh and --nfs.'
+			sync_transport="${1#--}"
+			shift
+			;;
 		--copy-links) copy_links=1; shift ;;
 		--)
 			# Keep command arguments intact, including words starting with dashes.
@@ -382,7 +377,7 @@ done
 # File options never silently turn a maintenance command into a transfer.
 if [ "$action" = exec ]; then
 	[ -z "$project_arg" ] && [ "$single_file_sync" -eq 0 ] &&
-		[ "$module_sync" -eq 0 ] && [ "$copy_links" -eq 0 ] && [ "$sync_ssh" -eq 0 ] ||
+		[ "$module_sync" -eq 0 ] && [ "$copy_links" -eq 0 ] && [ -z "$sync_transport" ] ||
 		argument_error 'exec does not accept file-sync options.'
 	[ "${#command_args[@]}" -gt 0 ] && [ -n "${command_args[0]}" ] ||
 		argument_error 'Provide a command after --.'
@@ -406,6 +401,17 @@ if [ "$action" = exec ]; then
 else
 	# A project is required even when --file supplies an absolute path.
 	[ -n "$project_arg" ] || argument_error 'sync requires --project DIR.'
+	[ -n "$sync_transport" ] || argument_error 'sync requires --ssh or --nfs.'
+fi
+
+# Only mounted sync needs probe and transfer deadlines.
+if [ "$sync_transport" = nfs ]; then
+	for mount_timeout in "${HOSTS_SYNC_MOUNT_TIMEOUT:-5}" "${HOSTS_SYNC_MOUNT_TRANSFER_TIMEOUT:-120}"; do
+		if ! hosts_valid_timeout "$mount_timeout"; then
+			printf 'Error: mount timeouts must be whole seconds from 1 through 86400.\n' >&2
+			exit 1
+		fi
+	done
 fi
 
 # Arguments and mode
@@ -449,10 +455,11 @@ fi
 if [ "$action" = sync ]; then
 	printf "Module  : %s\n" "$(color cyan "$([ "$module_sync" -eq 1 ] && echo yes || echo no)")"
 fi
-# Show an explicit transport override before selecting or contacting hosts.
-if [ "$sync_ssh" -eq 1 ]; then
-	printf 'Via     : %s\n' "$(color cyan SSH)"
-fi
+# Show the requested transport before selecting hosts.
+case "$sync_transport" in
+	ssh) printf 'Via     : %s\n' "$(color cyan SSH)" ;;
+	nfs) printf 'Via     : %s\n' "$(color cyan NFS)" ;;
+esac
 printf '\n'
 
 # Project details apply only to file transfers.
@@ -639,8 +646,7 @@ while IFS=$'\t' read -r tok ip_field segment_kind; do
 		if [ "$segment_kind" = physical ]; then
 			physical_hosts+=( "$server_fqdn" )
 		fi
-		# Keep the mount requirement when aliases appear in several segments.
-		# --ssh overrides this transfer policy after duplicate-name checks.
+		# Aliases in mount segments must be valid mountpoint names.
 		if [ "$segment_kind" = mount ]; then
 			mount_only_hosts+=( "$server_fqdn" )
 		fi
@@ -1363,11 +1369,6 @@ process_host() {
 	local user="$default_user"
 	local local_sshnocheck="$sshnocheck"
 	local status_text=""
-	local mount_only=0 mount_ready=0 mount_ip="" mount_point=""
-	# The marker requires mounts for file transfers unless --ssh overrides it.
-	if in_list "$server" "${mount_only_hosts[@]}"; then
-		mount_only=1
-	fi
 
 	# If a port was recorded for this host, add it to SSH options
 	local local_sshport_opt=""
@@ -1400,31 +1401,12 @@ process_host() {
 	fi
 
 	# Reject ambiguous local file targets before selecting either transport.
-	# Port-encoded SSH names cannot be mountpoint names; keep their SSH routing
-	# unless the segment explicitly requires mounts.
+	# Port-encoded SSH aliases are allowed outside [auto-local-mount] segments.
 	if [ "$is_local" -eq 1 ] && [ -z "$sshcmd" ] &&
-	   { [ "$mount_only" -eq 1 ] || hosts_valid_name "$server"; }; then
+	   { in_list "$server" "${mount_only_hosts[@]}" || hosts_valid_name "$server"; }; then
 		# Refuse destinations whose name or address selection is ambiguous.
 		if ! hosts_valid_name "$server" || in_list "$server" "${duplicate_host_names[@]}"; then
 			record_sync_result "$server" "Webmin" "error" 'Invalid or duplicate hostname; sync refused.'
-			return 0
-		fi
-	fi
-	# Explicit SSH and physical hosts bypass mounts but keep the name guards.
-	if [ "$sync_ssh" -eq 0 ] && [ "$is_local" -eq 1 ] && [ -z "$sshcmd" ] &&
-	   ! in_list "$server" "${physical_hosts[@]}" &&
-	   { [ "$mount_only" -eq 1 ] || hosts_valid_name "$server"; }; then
-		mount_point="$HOME/Mounts/$server"
-		mount_ip="$(get_host_ip "$server_raw")"
-		set_host_progress 'Checking NFS mount ..'
-		# A verified export selects the mounted copy path below.
-		if hosts_timeout "${HOSTS_SYNC_MOUNT_TIMEOUT:-5}" hosts_mount_probe "$mount_point" "$mount_ip"; then
-			mount_ready=1
-		elif [ "$mount_only" -eq 1 ]; then
-			# Mandatory mounts never fall back to an SSH file transfer.
-			status_text='Skipped: NFS mount unavailable; [auto-local-mount] requires mounted file sync.'
-			printf '%s: %s\n' "$server" "$status_text"
-			record_sync_result "$server" "Webmin" "skipped" "$status_text"
 			return 0
 		fi
 	fi
@@ -1730,7 +1712,23 @@ process_host() {
 	fi
 
 	# Mounted copies reuse all project routing above and never enter SSH code.
-	if [ "$mount_ready" -eq 1 ]; then
+	if [ "$sync_transport" = nfs ]; then
+		local mount_point="$HOME/Mounts/$server" mount_ip
+		if [ "$is_local" -eq 0 ] || in_list "$server" "${physical_hosts[@]}" ||
+		   ! hosts_valid_name "$server"; then
+			status_text='Skipped: NFS sync requires a local VM with a plain hostname.'
+		else
+			mount_ip="$(get_host_ip "$server_raw")"
+			set_host_progress 'Checking NFS mount ..'
+			if ! hosts_timeout "${HOSTS_SYNC_MOUNT_TIMEOUT:-5}" hosts_mount_probe "$mount_point" "$mount_ip"; then
+				status_text='Skipped: NFS mount unavailable.'
+			fi
+		fi
+		if [ -n "$status_text" ]; then
+			printf '%s: %s\n' "$server" "$status_text"
+			record_sync_result "$server" "Webmin" "skipped" "$status_text"
+			return 0
+		fi
 		sync_mounted_target "$mount_point" "$mount_ip" "$git_home/$initial_source" "/$target" Webmin
 		# Shared themes may also have a Usermin destination.
 		if [ -n "$target_usermin" ]; then

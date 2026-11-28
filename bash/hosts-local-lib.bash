@@ -81,7 +81,7 @@ hosts_host_key() {
 # hosts_local_records(file, [raw=0]): print host, IP and segment kind, tab-separated.
 # raw=1 retains debug- and trailing * for sync's SSH alias handling.
 # Keep duplicate records so callers can reject ambiguous mount destinations.
-# Kinds: remote, physical (local SSH), local VM, or mount (NFS required).
+# Kinds: remote, physical, local, or mount ([auto-local-mount]).
 hosts_local_records() {
 	LC_ALL=C awk -v raw="${2:-0}" '
 		/^[[:space:]]*#[[:space:]]*Segment[[:space:]]*:/ {
