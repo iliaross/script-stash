@@ -281,6 +281,7 @@ Examples:
 On macOS, --running selects local VMs only when UTM reports them as started,
 even if they have saved or active mounts. This applies to sync and exec.
 Minisforum [auto-local] hosts are eligible for SSH without a running UTM VM.
+SSH uses IPv4 for local VMs and Minisforum hosts.
 Use --all to skip VM discovery.
 
 Choose one transport for file sync. --nfs skips hosts without a usable local
@@ -1770,6 +1771,11 @@ process_host() {
 			local_sshnocheck="${local_sshnocheck/ConnectTimeout=3/ConnectTimeout=2}"
 		fi
 		local_nohup_sshpass="$sshpass_cmd -p $password "
+	fi
+
+	# Local guests and Minisforum use IPv4. Avoid waiting for IPv6 lookups.
+	if [ "$is_local" -eq 1 ]; then
+		local_sshnocheck="-4 $local_sshnocheck"
 	fi
 
 	# Resolve absolute guest paths and the required guard directories.
